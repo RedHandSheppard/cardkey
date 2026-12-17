@@ -1,0 +1,264 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<!-- Offline only: this page may not load or send anything over the network. -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; form-action 'none'; base-uri 'none'">
+<meta name="referrer" content="no-referrer">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CardKey Backup Reader</title>
+<style>
+  :root { --orange: #ff6600; --bg: #111; --panel: #1c1c1c; --line: #333; --text: #eee; --dim: #999; }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 15px/1.4 Consolas, "Courier New", monospace; }
+  header { background: var(--orange); color: #000; padding: 10px 16px; font-weight: bold; font-size: 17px; }
+  main { max-width: 760px; margin: 0 auto; padding: 16px; }
+  .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 14px; margin-bottom: 14px; }
+  label { display: block; color: var(--dim); margin: 8px 0 4px; }
+  input[type=password], input[type=text] { width: 100%; padding: 8px; background: #000; color: var(--text); border: 1px solid var(--line); border-radius: 4px; font: inherit; }
+  input:focus { outline: 2px solid var(--orange); }
+  button { background: var(--orange); color: #000; border: 0; border-radius: 4px; padding: 8px 14px; font: inherit; font-weight: bold; cursor: pointer; }
+  button.ghost { background: transparent; color: var(--orange); border: 1px solid var(--orange); padding: 3px 9px; font-weight: normal; }
+  button:disabled { opacity: .5; cursor: default; }
+  .row { display: flex; gap: 8px; align-items: center; margin-top: 12px; flex-wrap: wrap; }
+  #status { color: var(--dim); }
+  #status.err { color: #ff6b6b; }
+  .entry { border-top: 1px solid var(--line); padding: 10px 0; }
+  .entry:first-child { border-top: 0; }
+  .site { font-weight: bold; color: var(--orange); }
+  .field { display: flex; gap: 8px; align-items: center; margin-top: 4px; flex-wrap: wrap; }
+  .k { color: var(--dim); width: 46px; }
+  .v { word-break: break-all; }
+  .note { white-space: pre-wrap; margin-top: 4px; }
+  .hint { color: var(--dim); font-size: 13px; }
+  #results { display: none; }
+  h2 { font-size: 15px; margin: 0 0 6px; color: var(--dim); font-weight: normal; }
+</style>
+</head>
+<body>
+<header>CardKey Backup Reader</header>
+<main>
+  <div class="panel">
+    <label for="file">Backup file, or the file you hid it in (any name or type)</label>
+    <input id="file" type="file">
+    <label for="pw">Master password (from when the backup was made)</label>
+    <input id="pw" type="password" autocomplete="off" spellcheck="false">
+    <div class="row">
+      <button id="open">Open</button>
+      <button id="clear" class="ghost">Clear</button>
+      <span id="status"></span>
+    </div>
+    <p class="hint">Runs fully offline: nothing is uploaded or saved. Everything is cleared when you press Clear, close the tab, or after 5 minutes without activity.</p>
+  </div>
+  <div class="panel" id="results">
+    <h2 id="summary"></h2>
+    <input id="filter" type="text" placeholder="Search..." autocomplete="off" spellcheck="false">
+    <div id="list"></div>
+  </div>
+</main>
+<script>
+"use strict";
+// ---- Backup format (matches ck_vault.cpp) ----
+// New:  salt[16] | nonce[12] | iterations XOR mask u32 LE | ciphertext | tag[16]
+//       mask = first 4 bytes (LE) of HMAC-SHA256(key = salt, "iterations")
+// Old:  "CKB1" | iterations u32 | salt[16] | nonce[12] | ctLen u32 | ciphertext | tag[16]
+// Key:  PBKDF2-HMAC-SHA256(password, salt, iterations) -> 32 bytes. AES-256-GCM, AAD = header.
+// Plaintext: "CKD2" | seq u32 | accent u16 | lock u16 | count u16 | entries
+//        or  "CKD1" | accent u16 | lock u16 | count u16 | entries
+// Entry: type u8 (1 password, 2 note, 3 memo) | label | user | secret   (each: len u16 LE + bytes)
+const subtle = globalThis.crypto && globalThis.crypto.subtle;
+const enc = new TextEncoder();
+const u32 = (b, o) => (b[o] | (b[o + 1] << 8) | (b[o + 2] << 16) | (b[o + 3] << 24)) >>> 0;
+const u16 = (b, o) => b[o] | (b[o + 1] << 8);
+
+const MAX_BLOB = 48 * 1024 + 128;
+
+// Hidden backups sit at the end of another file, followed by a 20-byte tail:
+//   random[16] | (blobLength XOR first 4 bytes LE of HMAC-SHA256(random, "length")) u32 LE
+async function hiddenBlob(file) {
+  if (file.size < 64 + 20) return null;
+  const tail = new Uint8Array(await file.slice(file.size - 20).arrayBuffer());
+  const hk = await subtle.importKey("raw", tail.slice(0, 16), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  const mac = new Uint8Array(await subtle.sign("HMAC", hk, enc.encode("length")));
+  const len = (u32(tail, 16) ^ u32(mac, 0)) >>> 0;
+  if (len < 64 || len > MAX_BLOB || len > file.size - 20) return null;
+  return new Uint8Array(await file.slice(file.size - 20 - len, file.size - 20).arrayBuffer());
+}
+
+// A backup file is either a plain export (any name), or any file with a backup hidden at its end.
+async function openFile(file, password) {
+  if (!subtle) throw new Error("This browser can't do the decryption here. Try Chrome, Edge or Firefox.");
+  const candidates = [];
+  if (file.size >= 64 && file.size <= MAX_BLOB) candidates.push(new Uint8Array(await file.arrayBuffer()));
+  const hidden = await hiddenBlob(file);
+  if (hidden) candidates.push(hidden);
+  if (!candidates.length) throw new Error("Wrong password, or there's no CardKey backup in that file.");
+  let lastErr = null;
+  for (const c of candidates) {
+    try { return await decryptBackup(c, password); }
+    catch (e) { lastErr = e; }
+    finally { c.fill(0); }
+  }
+  throw new Error("Wrong password, or there's no CardKey backup in that file.");
+}
+
+async function decryptBackup(bytes, password) {
+  if (!subtle) throw new Error("This browser can't do the decryption here. Try Chrome, Edge or Firefox.");
+  if (bytes.length < 64) throw new Error("That file is too small to be a backup.");
+  let hl, salt, nonce, iters;
+  const isOld = bytes[0] === 0x43 && bytes[1] === 0x4B && bytes[2] === 0x42 && bytes[3] === 0x31; // CKB1
+  if (isOld) {
+    hl = 4 + 4 + 16 + 12 + 4;
+    iters = u32(bytes, 4);
+    salt = bytes.slice(8, 24);
+    nonce = bytes.slice(24, 36);
+  } else {
+    hl = 16 + 12 + 4;
+    salt = bytes.slice(0, 16);
+    nonce = bytes.slice(16, 28);
+    const hk = await subtle.importKey("raw", salt, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+    const mac = new Uint8Array(await subtle.sign("HMAC", hk, enc.encode("iterations")));
+    iters = (u32(bytes, 28) ^ u32(mac, 0)) >>> 0;
+  }
+  if (iters < 1000 || iters > 2000000) throw new Error("Wrong password, or that file isn't a CardKey backup.");
+  const pk = await subtle.importKey("raw", enc.encode(password), "PBKDF2", false, ["deriveKey"]);
+  const key = await subtle.deriveKey({ name: "PBKDF2", salt, iterations: iters, hash: "SHA-256" },
+                                     pk, { name: "AES-GCM", length: 256 }, false, ["decrypt"]);
+  let plain;
+  try {
+    plain = new Uint8Array(await subtle.decrypt(
+      { name: "AES-GCM", iv: nonce, additionalData: bytes.slice(0, hl), tagLength: 128 },
+      key, bytes.slice(hl)));
+  } catch (e) {
+    throw new Error("Wrong password, or that file isn't a CardKey backup.");
+  }
+  try { return parseVault(plain); } finally { plain.fill(0); }
+}
+
+function parseVault(p) {
+  const dec = new TextDecoder("utf-8");
+  const magic = String.fromCharCode(p[0], p[1], p[2], p[3]);
+  let pos;
+  if (magic === "CKD2") pos = 8; else if (magic === "CKD1") pos = 4;
+  else throw new Error("The file opened but its contents are damaged.");
+  const count = u16(p, pos + 4);
+  pos += 6;
+  const str = () => {
+    if (pos + 2 > p.length) throw new Error("damaged");
+    const n = u16(p, pos); pos += 2;
+    if (pos + n > p.length) throw new Error("damaged");
+    const s = dec.decode(p.subarray(pos, pos + n)); pos += n;
+    return s;
+  };
+  const entries = [];
+  for (let i = 0; i < count; i++) {
+    if (pos >= p.length) throw new Error("The file opened but its contents are damaged.");
+    const type = p[pos++];
+    entries.push({ type, label: str(), user: str(), secret: str() });
+  }
+  return entries;
+}
+
+// ---- Page ----
+const $ = (id) => document.getElementById(id);
+let entries = [];
+let idleTimer = null;
+
+function setStatus(msg, err) { $("status").textContent = msg; $("status").className = err ? "err" : ""; }
+
+function clearAll() {
+  entries = [];
+  $("list").replaceChildren();
+  $("results").style.display = "none";
+  $("pw").value = "";
+  $("filter").value = "";
+  $("file").value = "";
+  setStatus("");
+  if (idleTimer) clearTimeout(idleTimer);
+  idleTimer = null;
+}
+
+function touch() {
+  if (!entries.length) return;
+  if (idleTimer) clearTimeout(idleTimer);
+  idleTimer = setTimeout(() => { clearAll(); setStatus("Cleared after 5 minutes idle."); }, 5 * 60 * 1000);
+}
+
+function el(tag, cls, text) {
+  const e = document.createElement(tag);
+  if (cls) e.className = cls;
+  if (text !== undefined) e.textContent = text;
+  return e;
+}
+
+function copyButton(value) {
+  const b = el("button", "ghost", "Copy");
+  b.onclick = async () => {
+    try { await navigator.clipboard.writeText(value); b.textContent = "Copied"; }
+    catch (e) { b.textContent = "Can't copy"; }
+    setTimeout(() => (b.textContent = "Copy"), 1500);
+  };
+  return b;
+}
+
+function render() {
+  const q = $("filter").value.trim().toLowerCase();
+  const list = $("list");
+  list.replaceChildren();
+  const pw = entries.filter(e => e.type === 1).sort((a, b) => a.label.localeCompare(b.label));
+  const notes = entries.filter(e => e.type === 2).sort((a, b) => a.label.localeCompare(b.label));
+  for (const e of pw.concat(notes)) {
+    if (q && !(e.label + " " + e.user).toLowerCase().includes(q)) continue;
+    const box = el("div", "entry");
+    box.appendChild(el("div", "site", (e.type === 2 ? "Note: " : "") + (e.label || "(no name)")));
+    if (e.type === 1) {
+      const u = el("div", "field");
+      u.append(el("span", "k", "User"), el("span", "v", e.user), copyButton(e.user));
+      const p = el("div", "field");
+      const val = el("span", "v", "••••••••");
+      let shown = false;
+      const show = el("button", "ghost", "Show");
+      show.onclick = () => { shown = !shown; val.textContent = shown ? e.secret : "••••••••"; show.textContent = shown ? "Hide" : "Show"; };
+      p.append(el("span", "k", "Pass"), val, show, copyButton(e.secret));
+      box.append(u, p);
+    } else {
+      box.appendChild(el("div", "note", e.secret));
+    }
+    list.appendChild(box);
+  }
+  const np = pw.length, nn = notes.length;
+  $("summary").textContent = np + " password" + (np === 1 ? "" : "s") + (nn ? ", " + nn + " note" + (nn === 1 ? "" : "s") + " (older backup)" : "");
+}
+
+async function openBackup() {
+  const f = $("file").files[0];
+  const pass = $("pw").value;
+  if (!f) return setStatus("Pick the backup file first.", true);
+  if (!pass) return setStatus("Type the master password.", true);
+  $("open").disabled = true;
+  setStatus("Opening...");
+  try {
+    entries = await openFile(f, pass);
+    $("pw").value = "";
+    $("results").style.display = "block";
+    render();
+    setStatus("Opened.");
+    touch();
+  } catch (e) {
+    setStatus(e.message, true);
+  } finally {
+    $("open").disabled = false;
+  }
+}
+
+if (typeof document !== "undefined" && document.getElementById("open")) {
+  $("open").onclick = openBackup;
+  $("pw").addEventListener("keydown", (e) => { if (e.key === "Enter") openBackup(); });
+  $("clear").onclick = clearAll;
+  $("filter").addEventListener("input", () => { render(); touch(); });
+  for (const ev of ["click", "keydown", "mousemove"]) document.addEventListener(ev, touch);
+  window.addEventListener("pagehide", clearAll);
+}
+</script>
+</body>
+</html>
